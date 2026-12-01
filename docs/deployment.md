@@ -128,7 +128,7 @@ node test/host-smoke.mjs
 npm 已发布是前提——市场里点「安装」最终就是 `pnpm add <name>@<version>`。
 
 `package.json` 这边要成立的条件：`private` 已去掉、`files` 只列运行时必需文件、
-`engines.dsh` 覆盖目标版本。`npm pack --dry-run` 现在是 26 个文件 / 107 kB，构建上下文与上游源码都不在里面。
+`engines.dsh` 覆盖目标版本。`npm pack --dry-run` 现在是 26 个文件 / 约 108 kB，构建上下文与上游源码都不在里面。
 **新增运行时文件必须同时加进 `files`**：`docker/patch-llm.py` 就漏过一次——代码写了、测试过了，但没进包，
 `npm pack --dry-run` 的文件数才露出来。
 

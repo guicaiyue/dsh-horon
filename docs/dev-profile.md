@@ -44,7 +44,7 @@ node node_modules/@deepseek-ai/dsh/lib/bin.js --profile horon-dev \
         dataDir: '/home/xirizhi/.horon/docker'
 ```
 
-沿用本机已有的 `horon` 容器（`xirizhi/horon-service:1.0.0`，127.0.0.1:8710），二开时和日常用的记忆库是同一份，不另起数据目录。
+沿用本机已有的 `horon` 容器（镜像取自 `horon.lock.json` 的 `image`，127.0.0.1:8710），二开时和日常用的记忆库是同一份，不另起数据目录。
 
 `pnpm-workspace.yaml` 里给 `dsh-horon` 写 `skills: false`：本插件的 skills 由它自己注册 provider（读仓库 `skills/`），不走 pnpm 的 agent skill dir 链接，否则 install 会撞 `ERR_PNPM_NO_AGENT_SKILLS_DIR`。
 

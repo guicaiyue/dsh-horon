@@ -33,6 +33,16 @@ jobs:
           registry-url: 'https://registry.npmjs.org'
       - name: skills from the pinned commit
         run: node scripts/assemble.mjs --repo horon --out .build/ctx --skills
+      - name: the manuals actually made it into the tarball
+        run: |
+          # `skills/` is git-ignored, so a checkout has none: the step above is the only thing
+          # that puts them there. If it silently produces nothing, npm would ship a package whose
+          # `files` glob matches nothing — installs would have no horon-cli/circuit/plugin manual,
+          # and the skills provider would register zero skills without saying so.
+          for manual in skills/horon-cli/SKILL.md skills/horon-circuit/SKILL.md skills/horon-plugin/SKILL.md; do
+            grep -q " $manual\$" <<< "$(npm pack --dry-run 2>&1)" || {
+              echo "missing from the package: $manual"; exit 1; }
+          done
       - name: version matches the tag
         run: |
           tagged="${GITHUB_REF_NAME#v}"
