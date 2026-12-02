@@ -28,6 +28,12 @@
 
 `spawn`（跑本机克隆）与 `url`（接已有远端服务）仍在代码里，供开发使用，不在面板上出现。
 
+`docker` 模式下 `login` 打印的手册路径是**容器里**的 `/app/.agents/skills/horon-cli/SKILL.md`：上游
+`cli.py` 按"跑它的那个进程"所在文件系统拼路径，宿主读不到。插件在注入启动清单（和 `horon ["login"]`
+的输出）之前把这一行改写成本机那份 `skills/horon-cli/SKILL.md`，`spawn` / `artifact` 下路径本来就在本机，
+原样不动。镜像里也**不设**任何手册变量：上游只认 `HORON_MANUAL_FILE`（一份文件的全文，会替掉整行指针），
+不认 `HORON_MANUAL_LOCATION`。
+
 **首次安装没有 `mode`**：插件不启动任何东西，Horon 面板会先问「构建物 / Docker」。
 本机已有 `~/horon` 克隆的机器视为已选择 `spawn`，升级不会被重新询问。
 

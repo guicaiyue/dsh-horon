@@ -238,6 +238,35 @@ if (serving) {
   )
 }
 
+// ---- 7b. the login pointer names a path this machine can read -------------------------------
+// Under `url` the CLI runs inside the Horon container and prints /app/.agents/skills/horon-cli/
+// SKILL.md, which the host cannot open. spawn/artifact run the CLI here, where the printed path
+// exists and must be left alone. A node body that mentions such a path is not a pointer.
+{
+  const { localizeManualPointer } = await import('../harness.js')
+  const pointer = (file) =>
+    'The Horon manual (how to read and write memories) is not part of the login output. If you ' +
+    `have not read it this session, read it before doing anything else, all of it: ${file} ` +
+    '(hosts with the horon-cli skill installed can invoke it directly)'
+  const rest = '\n════════ [1/2] Startup nodes (Tag boot, 4 total) ════════\nbody'
+
+  const container = localizeManualPointer(pointer('/app/.agents/skills/horon-cli/SKILL.md') + rest)
+  assert.ok(!container.includes('/app/'), 'the container path is rewritten: ' + container.slice(0, 160))
+  assert.match(container, /horon-cli/, 'the rewritten pointer still names the manual')
+  assert.ok(container.endsWith(rest), 'only the pointer line is touched')
+
+  const room = await mkdtemp(path.join(os.tmpdir(), 'horon-manual-'))
+  const readable = path.join(room, '.agents', 'skills', 'horon-cli', 'SKILL.md')
+  await mkdir(path.dirname(readable), { recursive: true })
+  await writeFile(readable, '# manual\n')
+  const local = pointer(readable) + rest
+  assert.equal(localizeManualPointer(local), local, 'a path that exists on this machine is left alone')
+  await rm(room, { recursive: true, force: true })
+
+  const body = 'header\n/app/.agents/skills/horon-cli/SKILL.md is what the container prints'
+  assert.equal(localizeManualPointer(body), body, 'a node body is not a pointer')
+}
+
 // ---- 8. the bundled tag plugins ship with the package and seed without a network -------------
 {
   const seed = await import('../seed.js')

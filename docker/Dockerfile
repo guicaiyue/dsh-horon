@@ -91,6 +91,12 @@ RUN set -eu; \
 # HORON_DB as an absolute path is used as-is by cli.py, run_gateway.py and the service.
 # Environment wins over .env: load_dotenv never overrides an existing variable, and the image has
 # no .env anyway.
+#
+# No manual variable belongs here. `login` prints the SKILL.md path as the process running the CLI
+# sees it — /app/.agents/skills/horon-cli/SKILL.md inside this image — and cli.py reads only
+# HORON_MANUAL_FILE (a file path whose full text replaces that pointer line). Nothing reads a
+# HORON_MANUAL_*LOCATION*, so a value under that name does nothing at all; the dsh-horon host
+# rewrites the pointer to a path the model can actually open (harness.js localizeManualPointer).
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PYTHONUTF8=1 \
@@ -98,8 +104,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONPATH=/app \
     TZ=Asia/Shanghai \
     HORON_ROOT=/app \
-    HORON_DB=/data/horon.db \
-    HORON_MANUAL_LOCATION="the horon-cli skill (registered by the dsh dsh-horon plugin)"
+    HORON_DB=/data/horon.db
 
 VOLUME ["/data", "/app/.horon-local", "/app/backend/tag_plugins"]
 EXPOSE 8710

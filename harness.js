@@ -46,6 +46,7 @@ import http from 'node:http'
 import https from 'node:https'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 // Defaults must not carry anybody's absolute path: a clone on another machine has to work with
 // no `root`/`python` at all. The Horon repository is `~/horon` unless the profile says otherwise.
@@ -62,6 +63,7 @@ export function defaultPython(root) {
   return existsSync(venv) ? venv : 'python'
 }
 
+const HERE = path.dirname(fileURLToPath(import.meta.url))
 const GATEWAY_TIMEOUT_MS = 45_000 // Jev alone may take 20 s
 const SOURCE_KIND = 'horon'
 const UTF8_ENV = { PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' }
@@ -78,6 +80,27 @@ function settings(config) {
   const root = config.root ?? defaultRoot()
   const url = typeof config.url === 'string' && config.url.trim() ? config.url.trim().replace(/\/+$/, '') : undefined
   return { root, python: config.python ?? defaultPython(root), url }
+}
+
+// `login` opens with a pointer to the manual, and it names the file as the process running the
+// CLI sees it. Under `url` that process is the Horon container, so the pointer reads
+// /app/.agents/skills/horon-cli/SKILL.md — a path this machine cannot open, and a model that
+// follows it loses a turn to ENOENT. Only this side knows where the manual is here, so rewrite
+// that one path to the copy that ships with the package. `spawn` and `artifact` run the CLI on
+// this machine, where the printed path already exists and the text is left alone; a node body
+// that happens to mention the same path is never touched, because only the first line — the
+// pointer — is inspected.
+const MANUAL_POINTER = /[^\s"'()（）]*[\\/]\.agents[\\/]skills[\\/]horon-cli[\\/]SKILL\.md/
+
+// Exported for the smoke test; not part of the plugin surface.
+export function localizeManualPointer(text) {
+  const lineEnd = text.indexOf('\n')
+  const first = lineEnd === -1 ? text : text.slice(0, lineEnd)
+  const match = MANUAL_POINTER.exec(first)
+  if (!match || existsSync(match[0])) return text
+  const bundled = path.join(HERE, 'skills', 'horon-cli', 'SKILL.md')
+  const target = existsSync(bundled) ? bundled : 'the horon-cli skill'
+  return first.replace(MANUAL_POINTER, target) + (lineEnd === -1 ? '' : text.slice(lineEnd))
 }
 
 // Run `python <script> <args>` in the Horon root, feeding `stdin`; resolve {code, out, err}.
@@ -344,7 +367,9 @@ function registerTool(ctx, config) {
             env: sessionId ? { HORON_DSH_SESSION_ID: sessionId } : {},
             signal: exec?.signal,
           })
-      const text = out + err
+      // `horon ["login"]` prints the same pointer the boot hook injects; rewrite it here too, so
+      // the model sees a readable path whichever way login runs.
+      const text = args.args[0] === 'login' ? localizeManualPointer(out + err) : out + err
       if (code !== 0) throw new Error(`horon exited with code ${code}\n${text}`)
       // A long node costs a lot of context to read and usually buries today's answer under days of
       // history. Horon prints its own note above the same line; this one says what to do about it,
@@ -422,7 +447,7 @@ function registerHooks(ctx, config) {
             signal,
           })
       if (code !== 0) return ''
-      const text = out.trim()
+      const text = localizeManualPointer(out.trim())
       if (!text) return ''
       return `【Horon 启动清单】以下是这个会话的 boot 节点与最近改动，已替你跑过 login，不必再跑：\n${text}`
     } catch (e) {

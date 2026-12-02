@@ -27,7 +27,7 @@ Node 22+ ESM（无打包器、无运行时依赖）；`client.js` 是 dsh 客户
 
 ## 当前状态（2026-11-28）
 
-- 锁在上游 `b098914`（11-17，无 DB 迁移），镜像 `1.1.1`，npm 发布版 `1.6.3`。上游 HEAD 若有更新，升级清单见 `docs/deployment.md`。
+- 锁在上游 `b098914`（11-17，无 DB 迁移），镜像 `1.1.2`，npm 发布版 `1.6.3`。上游 HEAD 若有更新，升级清单见 `docs/deployment.md`。
 - **两条独立的更新线，别混**：改 `index.js` / `client.js` / `harness.js` / `docker.js` 只需 bump `package.json` 走 npm；改 `docker/**` 或 `horon_web_app.py` 必须同时 bump `horon.lock.json` 的 `image.tag` 并重建镜像，宿主机还要在设置页点一次**部署**才会换容器。
 - 模型路由（三个模型 + 三个端点 + 两条兜底链）由 `docker/patch-llm.py` 在运行时改成读 `HORON_*` 环境变量，设置页可配，留空即上游默认。见 README「模型路由与兜底」。
 - 与上游 npm 包 `horon-harness@0.1.0` 的关系、共存冲突与选型判据：`docs/vs-horon-harness.md`。
