@@ -71,7 +71,7 @@ import {
   renderTexts,
   startDeploy,
 } from './docker.js'
-import { applyHarness, defaultPython, defaultRoot } from './harness.js'
+import { applyHarness, defaultPython, defaultRoot, hooksEnabled } from './harness.js'
 import { seedTagPlugins } from './seed.js'
 
 export const name = 'dsh-horon'
@@ -671,7 +671,7 @@ async function handleApi(ctx, config, s, req, res, incoming) {
         artifact,
         // Whether tool calls are actually being checked by Horon's guard circuits right now.
         hooks: {
-          enabled: (config ?? {}).hooks !== false,
+          enabled: hooksEnabled(config),
           calls: harnessStats.calls ?? 0,
           denied: harnessStats.denied ?? 0,
           failed: harnessStats.failed ?? 0,

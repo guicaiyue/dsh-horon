@@ -20,7 +20,10 @@
 //   tools/pre-execute     -> PreToolUse        (deny -> {kind:'deny', reason})
 //   tools/post-execute    -> PostToolUse       (banner -> additionalContexts, after the result)
 //   agent/turn-stopping   -> Stop              (block -> agent.steer(reason), the turn runs one
-//                                               more step; the Stop after it does not block)
+//                                               more step; the Stop after it does not block).
+//                                               Stop is called on every turn: its handler is what
+//                                               ends the turn on Horon's side, so a steer decided
+//                                               before the call would skip it.
 //   session/event compaction/end, agent/created source compact|clear
 //                         -> marks the session compacted; the next UserPromptSubmit carries reset
 //
@@ -101,6 +104,18 @@ export function localizeManualPointer(text) {
   const bundled = path.join(HERE, 'skills', 'horon-cli', 'SKILL.md')
   const target = existsSync(bundled) ? bundled : 'the horon-cli skill'
   return first.replace(MANUAL_POINTER, target) + (lineEnd === -1 ? '' : text.slice(lineEnd))
+}
+
+// `login` and every `read_concept` end with a `[ YOU MAY ALSO NEED ]` block: the `#N [id] title`
+// rows carry the rank and the id that `place`/`cut` need, and each row is followed by an indented
+// `    ↳ When: …` line that is about two thirds of the block's bytes. The id is the handle, the
+// when-prose is not, so drop only the When lines and keep the header and the `#N` rows. A first
+// line is never a When line, so this does not overlap localizeManualPointer's pointer rewrite.
+const SUGGESTION_WHEN = /^[ \t]{2,}↳ When:[^\n]*(?:\n|$)/gm
+
+// Exported for the smoke test; not part of the plugin surface.
+export function stripSuggestionWhen(text) {
+  return typeof text === 'string' ? text.replace(SUGGESTION_WHEN, '') : text
 }
 
 // Run `python <script> <args>` in the Horon root, feeding `stdin`; resolve {code, out, err}.
@@ -254,15 +269,43 @@ function contentText(content) {
 // Retrieval commands: any of these means the model actually looked something up this turn.
 const RETRIEVAL_COMMANDS = new Set(['search_keyword', 'search_semantic', 'read_concept', 'recent', 'read_hook'])
 
-// Above this, a read_concept result is worth a note. Same line Horon itself uses
-// (backend/content_scope_audit.py OVERSIZE_BYTES): below it the CLI says nothing, so a plugin
-// threshold of its own would either nag earlier than the library or disagree with it.
-const LONG_NODE_BYTES = 8192
+// The same commands as they show up in a shell command line (`python frontend/cli.py read_concept
+// 12`, `docker exec horon … search_keyword 端口`) or in the inline lines of `horon batch`. Most
+// Horon reads on a host go through bash/pwsh rather than the `horon` tool, so watching the tool
+// call alone under-reports "looked it up" and the Stop nudge fires after a real lookup.
+const RETRIEVAL_WORD = /(?:search_keyword|search_semantic|read_concept|recent|read_hook)/
+
+// Did this tool call consult memory? Three shapes count: the `horon` tool running a retrieval
+// command, `horon batch` carrying retrieval lines, and a shell command that drives cli.py.
+function ranRetrieval(exec) {
+  const name = exec?.name
+  const argv = exec?.arguments?.args
+  if (name === 'horon') {
+    if (!Array.isArray(argv) || argv.length === 0) return false
+    if (RETRIEVAL_COMMANDS.has(argv[0])) return true
+    // `batch` reads its lines from an argument or from `--file`; when the file is the source the
+    // arguments only hold the path, so this is a floor, not a proof of absence.
+    return argv[0] === 'batch' && argv.some((token) => RETRIEVAL_WORD.test(String(token)))
+  }
+  if (name === 'bash' || name === 'pwsh') {
+    const command = exec?.arguments?.command
+    return typeof command === 'string' && command.includes('cli.py') && RETRIEVAL_WORD.test(command)
+  }
+  return false
+}
 
 // A prompt that reads like "recall something" rather than "do something". Used only to decide
 // whether to nudge once at Stop, so keep it narrow: a false positive costs one extra step.
 const RECALL_SIGNAL =
-  /(上次|之前|以前|早先|刚才|那个|本机|这台|为什么|怎么配|怎么设|是不是|有没有|还记得|你记的|我记得|上次说)/
+  /(上次|之前|以前|早先|刚才|本机|这台|为什么|怎么配|怎么设|是不是|有没有|还记得|你记的|我记得|上次说)/
+
+// The login sentence forks on the hooks switch. With hooks on, `runBoot` already injected this
+// session's boot nodes, which is exactly what `login` prints (~35 KB); telling the model to run
+// `login` anyway buys a second copy of the same 35 KB in the same context. With hooks off nothing
+// was injected, so the model still has to run it. MEMORY_POLICY keeps the hooks-off wording and
+// the hooks-on branch swaps that one clause, so the rest of the text is written once.
+const LOGIN_BY_HAND = '会话开始时先运行 login，手册'
+const LOGIN_AFTER_BOOT = '启动清单（boot 节点）已由宿主注入（没看到就运行 login）；手册'
 
 // Shown in every system prompt, so the storage contract travels with the plugin instead of
 // depending on a per-host AGENTS.md. Keep it in sync with the horon-cli manual (§2–3): this is a
@@ -292,8 +335,14 @@ const MEMORY_POLICY = [
   '- 工具名：shell 是 `pwsh` 或 `bash`（跨宿主写成 `pwsh|bash`），读文件 `read`，改文件 `edit`，搜索 `grep`/`glob`。',
   '- `--args-pattern` 是对序列化参数的整串正则（不是按 JSON 键匹配），所以写裸子串最稳：',
   '  拦 git push 写 `--args-pattern "git push"`，不要写 `{"CommandLine": "^git push"}`（那是 Claude Code 的键名，在 dsh 上永远匹配不到、规则静默失效）。',
-  '- `pwsh` 的参数键是 `command`，`edit` 是 `path`/`old`/`new`，`read` 是 `path`。要按键定位就写成 `"command":\\s*"git push`。',
+  '- 参数键：`pwsh`/`bash` 是 `command`（另需 `description`）；`edit` 是 `file_path`/`old_string`/`new_string`（`replace_all` 可选）；`read`/`write` 是 `file_path`（`read` 另有 `offset`/`limit`）；`grep`/`glob` 才是 `path`（+`pattern`）。要按键定位就写成 `"command":\\s*"git push`。',
 ].join('\n')
+
+// The policy text for this host: hooks on means the boot nodes already arrived with the first
+// step, so the one clause that tells the model to run `login` says not to instead.
+function memoryPolicy(hooksOn) {
+  return hooksOn ? MEMORY_POLICY.replace(LOGIN_BY_HAND, LOGIN_AFTER_BOOT) : MEMORY_POLICY
+}
 
 // The guard chain is fail-open by design (a dead service must not brick every tool call), so a
 // failure has to be audible: without it, "nothing was blocked" is indistinguishable from
@@ -305,14 +354,21 @@ const GUARD_DOWN = [
   '这不是「没有规则」，而是「规则没跑」——修好 Horon 服务（设置 → Horon 服务 看连通性）后新会话即恢复。',
 ].join('\n')
 
-function registerPolicy(ctx) {
+// Hooks off (`config.hooks: false` or HORON_HOOKS=off) keeps only the tool: nothing injects the
+// boot nodes, and the guard chain is not mounted, so the policy keeps the manual `login` sentence.
+export function hooksEnabled(config) {
+  return !(config?.hooks === false || /^(0|off|false|no)$/i.test(process.env.HORON_HOOKS ?? ''))
+}
+
+function registerPolicy(ctx, config) {
+  const policy = memoryPolicy(hooksEnabled(config))
   ctx.systemPrompt.section({
     name: 'horon:memory-policy',
     order: 1800,
     // Sub-agents get a restricted tool set without `horon`; the policy would only add noise there.
     text: (context) => {
       if (context.agent === undefined) return ''
-      return context.agent.session?.header?.parentSession === undefined ? MEMORY_POLICY : ''
+      return context.agent.session?.header?.parentSession === undefined ? policy : ''
     },
   })
 }
@@ -368,21 +424,15 @@ function registerTool(ctx, config) {
             signal: exec?.signal,
           })
       // `horon ["login"]` prints the same pointer the boot hook injects; rewrite it here too, so
-      // the model sees a readable path whichever way login runs.
-      const text = args.args[0] === 'login' ? localizeManualPointer(out + err) : out + err
+      // the model sees a readable path whichever way login runs. The suggestion block is trimmed
+      // after that rewrite, so the pointer line stays exactly as localizeManualPointer left it.
+      const text = stripSuggestionWhen(
+        args.args[0] === 'login' ? localizeManualPointer(out + err) : out + err,
+      )
       if (code !== 0) throw new Error(`horon exited with code ${code}\n${text}`)
-      // A long node costs a lot of context to read and usually buries today's answer under days of
-      // history. Horon prints its own note above the same line; this one says what to do about it,
-      // in the words the manual uses (split two things, or read it all and cut what is dead).
-      const bytes = Buffer.byteLength(text, 'utf8')
-      if (args.args[0] === 'read_concept' && bytes > LONG_NODE_BYTES) {
-        return (
-          text +
-          `\n\n【Horon】这次读了 ${bytes} 字节（约 ${Math.round(bytes / 3)} 个汉字），已过 8 KB 的膨胀线。` +
-          '整理记忆是你自己的事：装了两件事就拆成两个节点；只有一件事就读完全部内容，' +
-          '决定要不要改变观点和做法，再删掉重复和不再有用的内容。'
-        )
-      }
+      // No oversize note of our own: the CLI already prints OVERSIZE_READ_NOTE per node
+      // (`cli.py` OVERSIZE_BYTES) and judges one node at a time. Here `text` is the whole batch,
+      // so `read_concept 93 125` (two ordinary nodes) would always look over the line.
       return text
     },
   })
@@ -447,7 +497,9 @@ function registerHooks(ctx, config) {
             signal,
           })
       if (code !== 0) return ''
-      const text = localizeManualPointer(out.trim())
+      // Pointer first (line 1 only), then the suggestion block's When lines, so the boot payload
+      // keeps every `#N [id] title` row that `place`/`cut` need and loses the prose around it.
+      const text = stripSuggestionWhen(localizeManualPointer(out.trim()))
       if (!text) return ''
       return `【Horon 启动清单】以下是这个会话的 boot 节点与最近改动，已替你跑过 login，不必再跑：\n${text}`
     } catch (e) {
@@ -463,6 +515,7 @@ function registerHooks(ctx, config) {
   const pendingPrompt = new Map() // sessionId -> the user prompt that started the current turn
   const looked = new Set() // sessions that ran a retrieval command in the current turn
   const nudged = new Set() // sessions already reminded to search this turn (one nudge per turn)
+  const presented = new Set() // sessions that handed the user a deliverable in the current turn
   const booted = new Set() // sessions whose boot nodes were already injected
 
   // Parallel tool calls of one step run their pre/post-execute concurrently; gateway calls of one
@@ -497,7 +550,7 @@ function registerHooks(ctx, config) {
   ctx.on('agent/disposed', ({ agent }) => {
     const sid = sidOf(agent)
     for (const m of [lastText, queues, pendingPrompt]) m.delete(sid)
-    for (const s of [compacted, continuing, looked, nudged, booted]) s.delete(sid)
+    for (const s of [compacted, continuing, looked, nudged, presented, booted]) s.delete(sid)
   })
 
   ctx.on('agent/pre-step', async ({ agent, messages, signal }, next) => {
@@ -511,10 +564,13 @@ function registerHooks(ctx, config) {
       // A message she typed starts a new user turn; our Stop continuation no longer applies.
       continuing.delete(sid)
       const prompt = typed.map((m) => contentText(m.content)).filter(Boolean).join('\n')
-      // A new turn resets "did she look anything up": the nudge is per turn, not per session.
+      // A new turn resets "did she look anything up": the nudge is per turn, not per session. The
+      // present flag is per turn for the same reason — a deliverable handed over last turn says
+      // nothing about this one.
       pendingPrompt.set(sid, prompt)
       looked.delete(sid)
       nudged.delete(sid)
+      presented.delete(sid)
       const reset = compacted.delete(sid)
       res = await inOrder(sid, () =>
         callGateway('UserPromptSubmit', { session_id: sid, prompt, ...(reset ? { reset: true } : {}) }, signal),
@@ -543,10 +599,7 @@ function registerHooks(ctx, config) {
     if (sid) {
       // Mark the turn as "looked something up" before the call runs, so a failed search still
       // counts: the model did consult memory, the nudge has nothing to add.
-      if (exec.name === 'horon' && Array.isArray(exec.arguments?.args)) {
-        const cmd = exec.arguments.args[0]
-        if (RETRIEVAL_COMMANDS.has(cmd)) looked.add(sid)
-      }
+      if (ranRetrieval(exec)) looked.add(sid)
       const reset = compacted.delete(sid)
       const failedBefore = stats.failed ?? 0
       const res = await inOrder(sid, () =>
@@ -561,6 +614,9 @@ function registerHooks(ctx, config) {
         bump('denied')
         return { kind: 'deny', reason: res.reason || 'Blocked by Horon guard policy.' }
       }
+      // Only an allowed `present` handed the deliverable over; a denied one must not suppress the
+      // recall nudge later in the turn.
+      if (exec.name === 'present') presented.add(sid)
       if ((stats.failed ?? 0) > failedBefore) degraded.add(sid)
     }
     return next()
@@ -573,7 +629,15 @@ function registerHooks(ctx, config) {
     // A downstream block replaces the content the model sees with its feedback.
     const shown = downstream?.kind === 'block' ? downstream.feedback : (downstream?.content ?? result?.content)
     const res = await inOrder(sid, () =>
-      callGateway('PostToolUse', { session_id: sid, tool_name: exec.name, tool_output: contentText(shown) }, exec.signal),
+      callGateway('PostToolUse', {
+        session_id: sid,
+        tool_name: exec.name,
+        tool_output: contentText(shown),
+        // The upstream gateway uses this to recognise its own CLI introspection (`cli.py read_hook`
+        // / `audit`) and skip tool_result sensing, so a sensor that prints its own rule cannot
+        // re-fire on the bash output. Without it the filter has no command to look at.
+        tool_input: exec.arguments ?? {},
+      }, exec.signal),
     )
     if (!res?.context) return downstream
     return {
@@ -591,6 +655,7 @@ function registerHooks(ctx, config) {
       pendingPrompt.delete(sid)
       looked.delete(sid)
       nudged.delete(sid)
+      presented.delete(sid)
       await inOrder(sid, () => callGateway('Interrupt', { session_id: sid }))
       return
     }
@@ -598,10 +663,42 @@ function registerHooks(ctx, config) {
     const last = lastText.get(sid) ?? ''
     lastText.delete(sid)
 
+    // `Stop` runs for every turn, including one that will be steered. The gateway's Stop handler is
+    // what ends the turn on Horon's side (`end_turn`: turn-scoped sensors go dark, model_message
+    // sensors evaluate), so steering before it returned skipped that and left the sensors lit.
+    const res = await inOrder(sid, () =>
+      callGateway('Stop', {
+        session_id: sid,
+        last_assistant_message: last,
+        stop_hook_active: wasContinuing || isChild(agent),
+      }, signal),
+    )
+    if (signal?.aborted) return
+    // A blocked Stop is Horon's own continuation and outranks the nudge: the turn already gets one
+    // more step, and a second steer in the same breath would race it.
+    if (res?.decision === 'block' && res.reason) {
+      continuing.add(sid)
+      try {
+        agent.steer(bannerMessage(res.reason, 'Horon Harness · Stop'))
+      } catch (e) {
+        continuing.delete(sid)
+        log(`Stop continuation failed: ${e}`)
+        await inOrder(sid, () => callGateway('Requeue', { session_id: sid, context: res.reason }))
+      }
+      return
+    }
+
     // Nudge once per turn: the prompt asked for something the memory may already know, and nothing
     // was looked up. Cheaper than a wrong answer, and the model can still say "nothing there".
+    // Two receipts say the answer is already finished, so one more step only costs budget:
+    //   - a fenced code block in the last assistant message. Which block it is does not matter
+    //     (diff, report, agent-autoloop receipt): the model wrote raw text it means to hand over,
+    //     and a steer pushes a second final message that buries it.
+    //   - a `present` earlier in the turn: the deliverable already reached the user, so a second
+    //     final message reads as a revision of it.
     const prompt = pendingPrompt.get(sid) ?? ''
-    if (!looked.has(sid) && !nudged.has(sid) && !isChild(agent) && prompt && RECALL_SIGNAL.test(prompt)) {
+    const finished = presented.has(sid) || last.includes('```')
+    if (!finished && !looked.has(sid) && !nudged.has(sid) && !isChild(agent) && prompt && RECALL_SIGNAL.test(prompt)) {
       nudged.add(sid)
       continuing.add(sid)
       try {
@@ -611,6 +708,7 @@ function registerHooks(ctx, config) {
               '这一轮没有查过记忆，但问题像是记忆里可能已经有答案。',
               '先查一次再收尾：知道确切词用 ["search_keyword", "<词>"]，只有场景用 ["search_semantic", "<大白话>"]；',
               '查到就 read_concept 取正文并据此修正答案，确实没有就说明「记忆里没有」，然后正常结束。',
+              '如果你前面已经写过 agent-autoloop 回执（events/later/resolve/notice 的代码块），把整份原样重发，一个字都不要省。',
             ].join('\n'),
             'Horon Harness · 先查再答',
           ),
@@ -619,31 +717,12 @@ function registerHooks(ctx, config) {
         continuing.delete(sid)
         log(`recall nudge failed: ${e}`)
       }
-      return
-    }
-
-    const res = await inOrder(sid, () =>
-      callGateway('Stop', {
-        session_id: sid,
-        last_assistant_message: last,
-        stop_hook_active: wasContinuing || isChild(agent),
-      }, signal),
-    )
-    if (res?.decision !== 'block' || !res.reason || signal?.aborted) return
-    continuing.add(sid)
-    try {
-      agent.steer(bannerMessage(res.reason, 'Horon Harness · Stop'))
-    } catch (e) {
-      continuing.delete(sid)
-      log(`Stop continuation failed: ${e}`)
-      await inOrder(sid, () => callGateway('Requeue', { session_id: sid, context: res.reason }))
     }
   })
 }
 
 export function applyHarness(ctx, config = {}) {
   ctx.inject(['tools'], (toolsCtx) => registerTool(toolsCtx, config))
-  ctx.inject(['systemPrompt'], (promptCtx) => registerPolicy(promptCtx))
-  const off = config.hooks === false || /^(0|off|false|no)$/i.test(process.env.HORON_HOOKS ?? '')
-  if (!off) registerHooks(ctx, config)
+  ctx.inject(['systemPrompt'], (promptCtx) => registerPolicy(promptCtx, config))
+  if (hooksEnabled(config)) registerHooks(ctx, config)
 }

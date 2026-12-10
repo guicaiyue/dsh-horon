@@ -22,10 +22,16 @@ const SEEDED = { dataDir: SEED_DATA_DIR }
 function makeCtx() {
   const handlers = new Map() // event -> [fn]
   const routes = []
+  const sections = []
   const ctx = {
     logger: { warn: () => {}, info: () => {}, error: () => {} },
     tools: { register: (def) => assert.equal(def.name, 'horon') },
-    systemPrompt: { section: (section) => assert.ok(section.name) },
+    systemPrompt: {
+      section: (section) => {
+        assert.ok(section.name)
+        sections.push(section)
+      },
+    },
     skills: { registerProvider: () => {} },
     webServer: { register: (route) => routes.push(route) },
     connection: { requestRejection: () => undefined },
@@ -40,7 +46,7 @@ function makeCtx() {
     },
     fiber: { entry: { options: { id: 'dsh-horon' } } },
   }
-  return { ctx, handlers, routes }
+  return { ctx, handlers, routes, sections }
 }
 
 // A headless-shaped context: no webServer, no connection, no skills, no fiber — that is what the
@@ -142,11 +148,15 @@ const banners = (step.messages ?? []).map((m) => m.content?.[0]?.text ?? '')
 assert.ok(banners.some((text) => text.includes('拦截链未生效')), JSON.stringify(banners))
 
 // ---- 4. healthy path (needs a Horon service on this machine) ---------------------------------
-const serving = await fetch(`${LIVE}/api/sessions`, { signal: AbortSignal.timeout(1200) })
+// Opt-in: the live path calls the real gateway, which creates a Horon session and audit rows.
+// Off by default so a routine `node test/host-smoke.mjs` never writes memory; release checks run
+// with HORON_SMOKE_LIVE=1.
+const LIVE_OPT_IN = process.env.HORON_SMOKE_LIVE === '1'
+const serving = LIVE_OPT_IN && await fetch(`${LIVE}/api/sessions`, { signal: AbortSignal.timeout(1200) })
   .then((response) => response.ok)
   .catch(() => false)
 if (!serving) {
-  console.log(`skip: no Horon service on ${LIVE}, the healthy path was not exercised`)
+  console.log(`skip: live path off (set HORON_SMOKE_LIVE=1 to exercise ${LIVE})`)
 } else {
   const live = makeCtx()
   mod.apply(live.ctx, { mode: 'url', url: LIVE, ...SEEDED })
@@ -162,12 +172,17 @@ if (!serving) {
 }
 
 // ---- 5. recall nudge: fires once per turn, and only when nothing was looked up ----------------
+// `Stop` is called on every turn, steered or not: Horon's `end_turn` lives in the Stop handler, so
+// skipping the call (as the nudge used to) leaves turn-scoped sensors lit. Each case below also
+// proves the gateway saw the Stop before anything was steered.
+const gatewayCalls = async (routes) => (await status(routes)).hooks.calls
+
 // A turn whose prompt reads like a recall question, with no retrieval call, gets steered once.
 {
-  const nudged = makeCtx()
-  mod.apply(nudged.ctx, { mode: 'url', url: 'http://127.0.0.1:9', ...SEEDED })
-  const preStepN = nudged.handlers.get('agent/pre-step')[0]
-  const stopN = nudged.handlers.get('agent/turn-stopping')[0]
+  const nudge = makeCtx()
+  mod.apply(nudge.ctx, { mode: 'url', url: 'http://127.0.0.1:9', ...SEEDED })
+  const preStepN = nudge.handlers.get('agent/pre-step')[0]
+  const stopN = nudge.handlers.get('agent/turn-stopping')[0]
   const steered = []
   const agent = { id: 'smoke-nudge', steer: (m) => steered.push(m), session: { header: {} } }
 
@@ -175,35 +190,140 @@ if (!serving) {
     kind: 'enter',
     messages: [{ source: { kind: 'user' }, content: [{ type: 'text', text: '本机的截图快捷键是怎么配的' }] }],
   }))
+  const beforeNudge = await gatewayCalls(nudge.routes)
   await stopN({ agent, signal: undefined })
   assert.equal(steered.length, 1, 'one nudge for a recall-shaped prompt that did not search')
-  assert.ok(String(steered[0].content?.[0]?.text ?? steered[0]).includes('查'), 'the nudge says to search')
+  const nudgeText = String(steered[0].content?.[0]?.text ?? steered[0])
+  assert.ok(nudgeText.includes('查'), 'the nudge says to search')
+  assert.ok(nudgeText.includes('原样重发'), 'the nudge says to resend an earlier receipt verbatim')
+  assert.ok(
+    (await gatewayCalls(nudge.routes)) > beforeNudge,
+    'Stop reached the gateway, not just the steer',
+  )
 
-  // A second Stop in the same turn must not steer again.
+  // A second Stop in the same turn must not steer again, and still talks to the gateway.
+  const beforeSecond = await gatewayCalls(nudge.routes)
   await stopN({ agent, signal: undefined })
   assert.equal(steered.length, 1, 'the nudge is once per turn')
+  assert.ok((await gatewayCalls(nudge.routes)) > beforeSecond, 'the second Stop still reached the gateway')
 }
 
-// A turn that did search gets no nudge.
-{
+// A turn that did search gets no nudge — through the `horon` tool, or through a shell command that
+// drives the CLI (most Horon reads on a host go through bash/pwsh, not through the tool).
+for (const call of [
+  { name: 'horon', arguments: { args: ['search_keyword', '截图'] } },
+  { name: 'bash', arguments: { command: 'docker exec horon python /app/frontend/cli.py read_concept 12' } },
+]) {
   const quiet = makeCtx()
   mod.apply(quiet.ctx, { mode: 'url', url: 'http://127.0.0.1:9', ...SEEDED })
   const preStepQ = quiet.handlers.get('agent/pre-step')[0]
   const preExecQ = quiet.handlers.get('tools/pre-execute')[0]
   const stopQ = quiet.handlers.get('agent/turn-stopping')[0]
   const steered = []
-  const agent = { id: 'smoke-quiet', steer: (m) => steered.push(m), session: { header: {} } }
+  const agent = { id: `smoke-quiet-${call.name}`, steer: (m) => steered.push(m), session: { header: {} } }
 
   await preStepQ({ agent, messages: [] }, async () => ({
     kind: 'enter',
     messages: [{ source: { kind: 'user' }, content: [{ type: 'text', text: '本机的截图快捷键是怎么配的' }] }],
   }))
-  await preExecQ(
-    { name: 'horon', arguments: { args: ['search_keyword', '截图'] }, agent },
-    async () => ({ kind: 'allow' }),
-  )
+  await preExecQ({ ...call, agent }, async () => ({ kind: 'allow' }))
   await stopQ({ agent, signal: undefined })
-  assert.equal(steered.length, 0, 'a turn that already searched is not nudged')
+  assert.equal(steered.length, 0, `a turn that already looked it up is not nudged (${call.name})`)
+}
+
+// A fenced block in the last assistant message means the model already wrote what it hands over —
+// a report, a diff, an agent-autoloop receipt. Steering would bury it under a second final message,
+// so Stop leaves the turn alone (and still calls the gateway).
+{
+  const receipt = makeCtx()
+  mod.apply(receipt.ctx, { mode: 'url', url: 'http://127.0.0.1:9', ...SEEDED })
+  const preStepR = receipt.handlers.get('agent/pre-step')[0]
+  const sessionEvent = receipt.handlers.get('session/event')[0]
+  const stopR = receipt.handlers.get('agent/turn-stopping')[0]
+  const steered = []
+  const agent = { id: 'smoke-receipt', steer: (m) => steered.push(m), session: { header: {} } }
+
+  await preStepR({ agent, messages: [] }, async () => ({
+    kind: 'enter',
+    messages: [{ source: { kind: 'user' }, content: [{ type: 'text', text: '本机的截图快捷键是怎么配的' }] }],
+  }))
+  sessionEvent({ id: 'smoke-receipt' }, {
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'text', text: '写完了，回执如下。\n```\nstatus: ok\nevents: 1\n```' }] } },
+  })
+  const beforeReceipt = await gatewayCalls(receipt.routes)
+  await stopR({ agent, signal: undefined })
+  assert.equal(steered.length, 0, 'a last message with a fenced block is not nudged')
+  assert.ok((await gatewayCalls(receipt.routes)) > beforeReceipt, 'Stop was still called')
+}
+
+// A deliverable handed over with `present` this turn: the second message would read as a revision.
+{
+  const handed = makeCtx()
+  mod.apply(handed.ctx, { mode: 'url', url: 'http://127.0.0.1:9', ...SEEDED })
+  const preStepH = handed.handlers.get('agent/pre-step')[0]
+  const preExecH = handed.handlers.get('tools/pre-execute')[0]
+  const stopH = handed.handlers.get('agent/turn-stopping')[0]
+  const steered = []
+  const agent = { id: 'smoke-present', steer: (m) => steered.push(m), session: { header: {} } }
+
+  await preStepH({ agent, messages: [] }, async () => ({
+    kind: 'enter',
+    messages: [{ source: { kind: 'user' }, content: [{ type: 'text', text: '本机的截图快捷键是怎么配的' }] }],
+  }))
+  await preExecH({ name: 'present', arguments: { files: [{ path: 'report.md' }] }, agent }, async () => ({ kind: 'allow' }))
+  const beforePresent = await gatewayCalls(handed.routes)
+  await stopH({ agent, signal: undefined })
+  assert.equal(steered.length, 0, 'a turn that presented a deliverable is not nudged')
+  assert.ok((await gatewayCalls(handed.routes)) > beforePresent, 'Stop was still called')
+}
+
+// ---- 5b. policy text and the suggestion block: the three static contracts --------------------
+// S1: the key names are the ones dsh's file tools actually take (dsh-tool-fs/src/edit.ts).
+// S2: with hooks on, the boot nodes already arrived, so the policy must not ask for `login`;
+//     with hooks off nothing was injected and that sentence has to stay.
+// S6: only the `↳ When:` lines go — the block header and the `#N [id]` rows stay, because
+//     `place`/`cut` address nodes by that rank and id.
+{
+  const policyText = async (config) => {
+    const c = makeCtx()
+    mod.apply(c.ctx, { mode: 'url', url: 'http://127.0.0.1:9', ...SEEDED, ...config })
+    const section = c.sections.find((s) => s.name === 'horon:memory-policy')
+    assert.ok(section, 'the policy section is mounted')
+    return section.text({ agent: { session: { header: {} } } })
+  }
+
+  const hooked = await policyText({})
+  assert.ok(hooked.includes('old_string') && hooked.includes('new_string'), 'edit takes old_string/new_string')
+  assert.ok(hooked.includes('`file_path`'), 'read/write take file_path')
+  assert.ok(!/`edit` 是 `path`/.test(hooked), 'the path/old/new wording is gone')
+  assert.ok(hooked.includes('已由宿主注入'), 'with hooks on the policy says the boot nodes arrived')
+  assert.ok(!hooked.includes('会话开始时先运行 login'), 'the manual login sentence is replaced')
+
+  const byHand = await policyText({ hooks: false })
+  assert.ok(byHand.includes('会话开始时先运行 login'), 'with hooks off the policy still asks for a login')
+  assert.ok(!byHand.includes('已由宿主注入'), 'hooks off injected nothing, so nothing may say it did')
+
+  const { stripSuggestionWhen } = await import('../harness.js')
+  const block = [
+    '[ YOU MAY ALSO NEED ] (move: place <id> --in 2 --at <rank> | remove: cut <id...> --from 2)',
+    '  #1 [21] 在无 DRAM 的 NVMe 上大量顺序读取前先小批量拷关键文件',
+    '    ↳ When: 当要在 DRAM-less NVMe 上跑 du/find/rg 遍历或整盘克隆时',
+    '  #2 [3] 改 NextKDE 前先分清部署树与用户数据',
+    '    ↳ When: 要改 NextKDE 的外观、配置或服务时',
+    '',
+  ].join('\n')
+  const stripped = stripSuggestionWhen(block)
+  assert.ok(!stripped.includes('↳ When:'), 'every When line is gone: ' + JSON.stringify(stripped))
+  assert.ok(stripped.includes('[ YOU MAY ALSO NEED ]'), 'the block header stays (it names place/cut)')
+  assert.ok(stripped.includes('#1 [21]') && stripped.includes('#2 [3]'), 'the ranked ids stay')
+  assert.ok(stripped.includes('改 NextKDE 前先分清部署树与用户数据'), 'the node titles stay')
+  assert.equal(stripped.split('\n').length, 4, 'only the When lines were removed')
+
+  const atEof = '  #1 [21] title\n    ↳ When: no trailing newline'
+  assert.equal(stripSuggestionWhen(atEof), '  #1 [21] title\n', 'a When line at EOF is removed too')
+  const plain = 'no suggestion block here'
+  assert.equal(stripSuggestionWhen(plain), plain, 'text without a block passes through')
 }
 
 // ---- 6. abort tells Horon to end the turn ---------------------------------------------------
