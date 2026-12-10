@@ -1,0 +1,289 @@
+--- a/frontend/cli.py
++++ b/frontend/cli.py
+@@ -381,12 +381,13 @@
+     return f"(Horon manual not found: {_SKILL_PATH})", None
+ 
+ 
+-def _format_login(db, recent_n: int, with_manual: bool = True) -> str:
++def _format_login(db, recent_n: int, with_manual: bool = True, trace: bool = True) -> str:
+     """会话开场：boot 节点全文 + 最近修改的节点。
+ 
+     输入: db, recent_n（recent 条数，0 表示不显示）,
+-          with_manual（False 时不带说明书的位置和全文，见 _login_manual_parts）。
+-    行为: 对挂了系统 Tag `boot` 的节点逐个 read_concept，整批记一次注意力转移；
++          with_manual（False 时不带说明书的位置和全文，见 _login_manual_parts）,
++          trace（False 时整批启动节点不记注意力转移，见 login --no-trace）。
++    行为: 对挂了系统 Tag `boot` 的节点逐个 read_concept，trace 为真时整批记一次注意力转移；
+           最后附 recent。boot 清单存在库里，改清单用 add/delete <节点> tag boot。
+     输出: 拼好的纯文本。
+     """
+@@ -415,10 +416,11 @@
+         parts.append(header + "\n(No node has the boot Tag. Use `add <node> tag boot` to choose startup nodes.)")
+     else:
+         results = [db.read_concept(cid) for cid in boot_ids]
+-        try:
+-            db.record_transition([r.id for r in results])
+-        except Exception:
+-            logging.getLogger(__name__).debug("record_transition failed", exc_info=True)
++        if trace:
++            try:
++                db.record_transition([r.id for r in results])
++            except Exception:
++                logging.getLogger(__name__).debug("record_transition failed", exc_info=True)
+         # 推荐是开局看见别的节点存在的入口，留着；但同一个节点会在几个启动节点底下各列一次，书腰重复印
+         # 很占篇幅。所以启动节点自己和前面已列过的推荐只印名次和 ID 一行（名次保持连续，可以直接拿去 place）。
+         seen = set(boot_ids)
+@@ -803,6 +805,11 @@
+     p.add_argument("concept", nargs="+",
+                    help="One or more names, aliases or IDs. Several at once count as a single read: "
+                         "their order is not recorded as an attention shift.")
++    # 维护读：照样记审计日志（便于事后查这次读过什么），但不建注意力边，也不给下一次读取当来源。
++    p.add_argument("--no-trace", dest="no_trace", action="store_true",
++                   help="Maintenance read: do not record an attention transition (no A -> B edge) and keep this "
++                        "read out of the chain later reads trace back through. The audit log still gets the rows, "
++                        "marked sub_action='no_trace'. Use it when re-reading a node only to check or repair it.")
+ 
+     # read_hook — 查看 read_concept 隐藏的 sensor_hook / tool_guard 完整规则与 on_fire 提醒全文
+     p = add_command("read_hook", "Show full sensor_hook / tool_guard rules and on_fire text hidden by read_concept.")
+@@ -875,6 +882,10 @@
+         help="How many recent concepts to show (default: 10, 0 to hide)")
+     # 远程模式下本地 CLI 发给服务器时加上：说明书的位置和全文由本地补，服务器上的说明书设置不该出现在本地输出里
+     p.add_argument("--without-manual", action="store_true", help=argparse.SUPPRESS)
++    # 维护轮开场：启动节点照样打印，但不建注意力边（这次读不当来源，也不被下一次读取当成来源）。
++    p.add_argument("--no-trace", dest="no_trace", action="store_true",
++                   help="Maintenance session start: print the boot nodes without recording an attention "
++                        "transition for them. The audit log still gets the row, marked sub_action='no_trace'.")
+ 
+     # batch
+     p = add_command("batch",
+@@ -929,8 +940,12 @@
+         for r in rows:
+             src = "(system)" if r["source_concept_id"] is None \
+                 else f"(source: id={r['source_concept_id']})"
+-            lines.append(
+-                f"  {r['name']}  — {r['usage_count']} concept(s)  {src}")
++            # 计数口径：usage_count 排掉了源节点（见 _db_concepts.list_tags）。源节点自己也挂着
++            # 这个 Tag 时单独标出来，读的人一眼知道库里为什么多一行，而不是以为计数漏了。
++            members = f"{r['usage_count']} members"
++            if r.get("source_is_member"):
++                members += " (+1 source)"
++            lines.append(f"  {r['name']}  — {members}  {src}")
+             desc = r.get("plugin_description")
+             if desc:
+                 for i, dl in enumerate(desc.splitlines()):
+@@ -1020,11 +1035,13 @@
+     elif args.command == "read_concept":
+         # 同一节点传了多次（含名字与别名混用）只保留一份
+         results = list({r.id: r for r in (db.read_concept(c) for c in args.concept)}.values())
+-        try:
+-            db.record_transition([r.id for r in results])
+-        except Exception:
+-            logging.getLogger(__name__).debug(
+-                "record_transition failed", exc_info=True)
++        # --no-trace 是维护读：不建 A → B 的注意力边，也不把这次读留在链条里给下一次读当来源。
++        if not getattr(args, "no_trace", False):
++            try:
++                db.record_transition([r.id for r in results])
++            except Exception:
++                logging.getLogger(__name__).debug(
++                    "record_transition failed", exc_info=True)
+         return results[0] if len(results) == 1 else BatchReadOutput(results)
+ 
+     elif args.command == "read_hook":
+@@ -1086,7 +1103,8 @@
+         return RawOutput(_format_recent(db.recent_mutations(args.n)))
+ 
+     elif args.command == "login":
+-        return RawOutput(_format_login(db, args.recent_n, with_manual=not args.without_manual))
++        return RawOutput(_format_login(db, args.recent_n, with_manual=not args.without_manual,
++                                       trace=not getattr(args, "no_trace", False)))
+ 
+     elif args.command == "search_semantic":
+         results = db.search_by_intent(args.query, limit=args.limit)
+@@ -1124,6 +1142,10 @@
+         sub_action = ",".join(str(t) for t in args.to_concepts)
+         if args.both:
+             sub_action += ":both"
++    elif cmd in ("read_concept", "login") and getattr(args, "no_trace", False):
++        # 维护读：审计日志照样留行（查得到这次读了什么），但 record_transition 回查时
++        # 按这个标记把整次读取排除在链条之外，不给下一次读取当来源。
++        sub_action = "no_trace"
+ 
+     try:
+         result = _dispatch(args, db)
+@@ -1132,8 +1154,10 @@
+         raise
+ 
+     if isinstance(result, BatchReadOutput):
+-        # 同一批的行共用一个 sub_action，record_transition 据此把这批算作一次读取
+-        batch_tag = f"batch:{uuid.uuid4().hex}"
++        # 同一批的行共用一个 sub_action，record_transition 据此把这批算作一次读取。
++        # 维护读（--no-trace）整批打在 no_trace 名下：record_transition 的回查按这个标记
++        # 把整批排除在链条之外，批次分组也就无从谈起，所以不再另发 batch 标记。
++        batch_tag = sub_action or f"batch:{uuid.uuid4().hex}"
+         for r in result.results:
+             db.log_action(command=cmd, concept_id=r.id, concept_name=r.name,
+                           sub_action=batch_tag, success=True)
+--- a/backend/_db_query.py
++++ b/backend/_db_query.py
+@@ -716,6 +716,10 @@
+         Traces back up to 3 recent distinct reads (a batch counts as one read).
+         The most recent read has relevance 1.0, the second 0.5, and the third 0.25.
+ 
++        维护读（read_concept/login 带 --no-trace，审计行 sub_action='no_trace'）不算读取：
++        回查时整行排除，既不参与分组、不占最近的 3 次来源名额，也不会因为"只跳过建边"
++        而继续留在链条里当来源。
++
+         Algorithm for each traced 'from_id':
+         1. Decay all outgoing weights from A by γ^relevance (0.95 / ≈0.975 / ≈0.987):
+            the decay is scaled the same way as the gain, so a distant source that only
+@@ -729,6 +733,7 @@
+         recent_reads = self.conn.execute(
+             "SELECT id, concept_id, timestamp, sub_action FROM cli_audit_log "
+             "WHERE command = 'read_concept' AND success = 1 AND session_id = ? "
++            "AND (sub_action IS NULL OR sub_action != 'no_trace') "
+             "ORDER BY id DESC LIMIT 30",
+             (self.session_id,),
+         ).fetchall()
+--- a/backend/_db_concepts.py
++++ b/backend/_db_concepts.py
+@@ -416,10 +416,19 @@
+         )
+ 
+     def list_tags(self) -> list[dict]:
+-        """Return all registered tags with usage counts (excluding source concept)."""
++        """Return all registered tags with usage counts (excluding source concept).
++
++        除 usage_count 外还给出 source_is_member：源节点自己是否也挂了这个 Tag。
++        成员语义不变（计数仍排掉源节点，add/delete tag 的判定不看这个字段），
++        它只供 CLI 渲染成 `303 members (+1 source)`，让"CLI 说 303、库里有 304 行"
++        这个差异在输出里自解释，而不是让人以为丢了一条。
++        """
+         rows = self.conn.execute(
+             "SELECT t.name, t.source_concept_id, "
+-            "  COUNT(ct.concept_id) AS usage_count "
++            "  COUNT(ct.concept_id) AS usage_count, "
++            "  EXISTS (SELECT 1 FROM concept_tags sc "
++            "          WHERE sc.tag = t.name AND sc.concept_id = t.source_concept_id) "
++            "    AS source_is_member "
+             "FROM tags t "
+             "LEFT JOIN concept_tags ct ON t.name = ct.tag "
+             "  AND (t.source_concept_id IS NULL "
+@@ -429,6 +438,8 @@
+         ).fetchall()
+         result = [dict(r) for r in rows]
+         for r in result:
++            # SQLite 的 EXISTS 给整数 0/1，转成 bool 免得调用方拿它当真值以外的数用。
++            r["source_is_member"] = bool(r.get("source_is_member"))
+             try:
+                 plugin = self._get_plugin(r["name"])
+             except TagPluginError as e:
+--- a/backend/harness/adapters/opencode.py
++++ b/backend/harness/adapters/opencode.py
+@@ -14,7 +14,7 @@
+                    mcp__<服务器>__<工具>（opencode 叫 <服务器>_<工具>），同一个 MCP 工具的规则各宿主通用。
+                    放行时的通知不能当场送达（tool.execute.before 没有可写的上下文），先入队，
+                    由紧接着的 PostToolUse 排空。
+-  PostToolUse      {session_id, tool_name, tool_output, mcp_servers?} → {context?}   插件把 context 追加到工具输出末尾
++  PostToolUse      {session_id, tool_name, tool_input?, tool_output, mcp_servers?} → {context?}   插件把 context 追加到工具输出末尾
+   Stop             {session_id, last_assistant_message, stop_hook_active}
+                                                          → {decision:"block", reason} 或 {}
+                    block 时插件把 reason 当作一条新消息发回同一会话，让模型接着写；
+@@ -27,6 +27,7 @@
+ from __future__ import annotations
+ 
+ import json
++import re
+ from typing import Any
+ 
+ from backend.db import HoronDB
+@@ -37,6 +38,38 @@
+ # 与 codex / claude-code 一致：空工具结果也要能被正则传感器看到。
+ EMPTY_TOOL_RESULT = "<HORON_EMPTY_TOOL_RESULT>"
+ 
++# 该跳 tool_result 感知的那一类命令：把 Horon 自己的规则/审计打印回上下文的 CLI 内省调用。
++# 为什么只挡这一类：sensor 329 的 `--tool '(?!horon$).+'` 只挡住 horon 工具本身，
++# `docker exec horon python /app/frontend/cli.py read_hook 329` 走的是 bash，工具名是 bash，
++# 输出里又是规则原文，于是同一条 sensor 又命中自己，还会白问一次 Jev。
++# 不做的：不一刀切所有 bash（本轮 80% 的 Horon 调用走 bash，挡掉整类会连正常读取一起哑掉），
++# 也不挡 tool_call 事件（guard() 里那次 sense 吃的是参数、不是输出，自指不来自这里）。
++SHELL_TOOLS = frozenset({"bash", "Bash", "pwsh", "pwsh.exe", "PowerShell", "powershell", "shell"})
++_CLI_PATH_RE = re.compile(r"\bcli\.py\b")
++# 子命令要求是独立的词（前面是空白或引号、后面是空白/引号/行尾）：
++# `... audit.log`、`--audit` 这类不算，免得 `grep 'cli.py' audit.log` 被当成 CLI 调用。
++# \b 对下划线算词字符，所以 audit_cluster 也不算 audit。
++_CLI_INTROSPECTION_RE = re.compile(r"(?:(?<=\s)|(?<=[\"']))(?:read_hook|audit)(?=[\s\"']|$)",
++                                   re.IGNORECASE | re.MULTILINE)
++
++
++def is_cli_introspection(tool_name: str, tool_input: Any) -> bool:
++    """这次工具调用是不是在打印 Horon 自己的钩子规则 / 审计报告。
++
++    输入：工具名（已过 mcp_tool_name）、工具参数（payload 的 tool_input）。
++    行为：只看 shell 类工具的 command 参数，要求命令行里同时出现 `cli.py` 与
++          `read_hook` / `audit` 之一；其余情况一律返回 False，感知照常跑。
++    输出：True 表示这条 tool_result 跳过 sense（不匹配、不点火、不问 Jev）。
++    """
++    if not tool_name or tool_name not in SHELL_TOOLS:
++        return False
++    if not isinstance(tool_input, dict):
++        return False
++    command = tool_input.get("command")
++    if not isinstance(command, str) or not command:
++        return False
++    return bool(_CLI_PATH_RE.search(command)) and bool(_CLI_INTROSPECTION_RE.search(command))
++
+ 
+ def _sanitize(name: str) -> str:
+     """opencode 拼 MCP 工具名时对服务器名的处理：非 [A-Za-z0-9_-] 的字符换成下划线。"""
+@@ -125,7 +158,12 @@
+         sync_session(db, adapter)
+         tool_name = mcp_tool_name(_text(payload, "tool_name"), payload.get("mcp_servers"))
+         combined = _text(payload, "tool_output") or EMPTY_TOOL_RESULT
+-        fired = sense(db, event_type="tool_result", text=combined, tool_name=tool_name)
++        # 打印 Horon 自己规则/审计的那条 bash：输出里带规则原文，再喂给同一条 sensor 就是自点火。
++        # 跳过的是这一次感知，tool_call 侧（guard）和别的工具照旧。
++        if is_cli_introspection(tool_name, payload.get("tool_input")):
++            fired = []
++        else:
++            fired = sense(db, event_type="tool_result", text=combined, tool_name=tool_name)
+         banner = drain(db, extra_messages=fired)
+         return 0, ({"context": banner} if banner else {}), None
+ 
+--- a/backend/harness/opencode-plugin.js
++++ b/backend/harness/opencode-plugin.js
+@@ -260,7 +260,15 @@
+       await inOrder(sid, async () => {
+         const res = await callGateway(
+           "PostToolUse",
+-          { session_id: sid, tool_name: input.tool, tool_output: toolResultText(output), mcp_servers: mcpServers },
++          {
++            session_id: sid,
++            tool_name: input.tool,
++            // 参数一起送：Horon 只拿它判断"这次是不是在打印自己的钩子规则/审计"，
++            // 不看输出正文（见 adapters/opencode.py 的 is_cli_introspection）。
++            tool_input: input.args ?? {},
++            tool_output: toolResultText(output),
++            mcp_servers: mcpServers,
++          },
+           log,
+         )
+         if (!res?.context) return
+--- a/backend/harness/dsh-plugin/index.js
++++ b/backend/harness/dsh-plugin/index.js
+@@ -615,7 +615,14 @@
+     // A downstream block replaces the content the model sees with its feedback.
+     const shown = downstream?.kind === 'block' ? downstream.feedback : (downstream?.content ?? result?.content)
+     const res = await inOrder(sid, () =>
+-      callGateway('PostToolUse', { session_id: sid, tool_name: exec.name, tool_output: contentText(shown) }, exec.signal),
++      callGateway('PostToolUse', {
++        session_id: sid,
++        tool_name: exec.name,
++        // 参数一起送：Horon 只拿它判断"这次是不是在打印自己的钩子规则/审计"，
++        // 不看输出正文（见 adapters/opencode.py 的 is_cli_introspection）。
++        tool_input: exec.arguments ?? {},
++        tool_output: contentText(shown),
++      }, exec.signal),
+     )
+     if (!res?.context) return downstream
+     return {
