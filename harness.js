@@ -68,6 +68,13 @@ export function defaultPython(root) {
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const GATEWAY_TIMEOUT_MS = 45_000 // Jev alone may take 20 s
+
+// Service-mode CLI calls are not hook calls: an `audit` over the whole graph or a slow
+// `search_semantic` routinely outlives the Node global agent's 5 s socket timeout (NAS measured a
+// 15.9 s audit and a 4.3-4.7 s semantic search). When that timeout fires the request is torn down
+// but the service keeps executing, so a write can land while the model sees "failed" and retries.
+// Align with the service-side HORON_CLI_TIMEOUT (default 900 s) and make the failure say so.
+const CLI_TIMEOUT_MS = Number(process.env.HORON_CLI_TIMEOUT_MS) || 900_000
 const SOURCE_KIND = 'horon'
 const UTF8_ENV = { PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' }
 // CLI flags whose value is a file on the caller's machine, mapped to the flag that takes the text.
@@ -234,11 +241,24 @@ async function localizeArgs(argv, cwd) {
 // Service mode: one CLI call, with the files it names read and written on this machine.
 async function runRemoteCli(url, argv, { sessionId, cwd, signal }) {
   const { args, stdin, outFile } = await localizeArgs(argv, cwd)
-  const reply = await postService(url, '/api/cli', {
-    args,
-    ...(sessionId ? { session_id: sessionId } : {}),
-    ...(stdin !== undefined ? { stdin } : {}),
-  }, { signal })
+  let reply
+  try {
+    reply = await postService(url, '/api/cli', {
+      args,
+      ...(sessionId ? { session_id: sessionId } : {}),
+      ...(stdin !== undefined ? { stdin } : {}),
+    }, { signal, timeoutMs: CLI_TIMEOUT_MS })
+  } catch (e) {
+    // A timed-out write may already have landed: the service does not cancel work when the client
+    // hangs up. Say that explicitly instead of the old "timed out after undefined ms".
+    if (/timed out after/.test(String(e?.message))) {
+      throw new Error(
+        `Horon service CLI timed out after ${CLI_TIMEOUT_MS} ms. The command may have already completed on the service: `
+        + 'read the node or run `recent` before retrying a write; retry only reads.',
+      )
+    }
+    throw e
+  }
   if (outFile === undefined || reply.code !== 0) return reply
   // The CLI prints the memory with one "\n" appended; write what it would have written.
   const content = reply.out.endsWith('\n') ? reply.out.slice(0, -1) : reply.out

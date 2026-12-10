@@ -326,6 +326,28 @@ for (const call of [
   assert.equal(stripSuggestionWhen(plain), plain, 'text without a block passes through')
 }
 
+// ---- 5c. a slow service CLI call must use an explicit timeout, not the agent's 5 s default ----
+{
+  const http = await import('node:http')
+  const server = http.createServer((_req, res) => {
+    setTimeout(() => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end('{"code":0,"stdout":"ok"}')
+    }, 300)
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const { postService } = await import('../harness.js')
+    await assert.rejects(
+      postService(`http://127.0.0.1:${server.address().port}`, '/api/cli', '{}', { timeoutMs: 50 }),
+      /timed out after 50 ms/,
+      'the explicit timeout wins over the agent default',
+    )
+  } finally {
+    server.close()
+  }
+}
+
 // ---- 6. abort tells Horon to end the turn ---------------------------------------------------
 {
   const aborted = makeCtx()
