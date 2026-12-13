@@ -18,8 +18,39 @@ on:
   workflow_dispatch:
 
 jobs:
+  # Artifacts are keyed by the pinned upstream commit, and assemble.mjs stamps manifest.json with
+  # `builtAt`, so rebuilding the same commit yields different bytes. The publish job replaces the
+  # assets of tag `horon-<commit8>` in place, which would break the sha256 that every plugin
+  # release so far verified against — a lock edit that only touches `image.tag` must not rebuild.
+  gate:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: pin
+        run: echo "short=$(jq -r .horon.commit horon.lock.json | cut -c1-8)" >> "$GITHUB_OUTPUT"
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "manual dispatch: rebuilding on purpose"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          tag="horon-${{ steps.pin.outputs.short }}"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets \
+               -q '.assets[].name' 2>/dev/null | grep -q '^horon-app-'; then
+            echo "$tag already publishes artifacts; nothing to rebuild"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
-    if: github.event_name == 'workflow_dispatch' || !startsWith(github.event.head_commit.message || '', 'chore(lock)')
+    needs: gate
+    if: needs.gate.outputs.build == 'true' && (github.event_name == 'workflow_dispatch' || !startsWith(github.event.head_commit.message || '', 'chore(lock)'))
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false

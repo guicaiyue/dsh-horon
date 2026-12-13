@@ -97,7 +97,9 @@ function fakeRes() {
 
 async function status(routes) {
   const res = fakeRes()
-  await routes[0].handler({ method: 'GET', url: '/dsh-horon/_dsh/status', headers: {}, on() {} }, res)
+  // dsh 0.3 起准入在 WebServer 层完成，handler 的第三个参数是准入 Peer；这里模拟“已准入”。
+  const peer = { id: 'peer-smoke' }
+  await routes[0].handler({ method: 'GET', url: '/dsh-horon/_dsh/status', headers: {}, on() {} }, res, peer)
   assert.equal(res.statusCode, 200, `status answered ${res.statusCode}: ${res.body}`)
   return JSON.parse(res.body)
 }

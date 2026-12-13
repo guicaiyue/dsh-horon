@@ -360,13 +360,19 @@ function registerConsoleRoute(ctx, config, s) {
         web.webServer.register({
           kind: 'prefix',
           path: ROUTE,
-          handler: (req, res) => {
+          handler: (req, res, peer) => {
             // Same fence as dsh's own routes: trusted Host/Origin and a logged-in browser.
-            const rejection = web.connection.requestRejection(req)
-            if (rejection !== undefined) {
-              res.statusCode = rejection
-              res.end()
-              return
+            // dsh 0.2.x 把这道闸放在 `connection.requestRejection()`，由路由自己调；0.3 起该方法
+            // 已删除，WebServer 在派发前跑 `webserver/authorize`（`auth` 默认 required），被拒的
+            // 请求进不到 handler，进来的第三个参数就是准入 Peer —— 再手调 requestRejection 会抛
+            // TypeError，被 webserver 兜成 400，于是 `/dsh-horon/` 与 `_dsh/*` 全部打不开。
+            if (peer === undefined) {
+              const rejection = web.connection.requestRejection?.(req)
+              if (rejection !== undefined) {
+                res.statusCode = rejection
+                res.end()
+                return
+              }
             }
             const incoming = new URL(req.url ?? '/', 'http://dsh.invalid')
             if (incoming.pathname.startsWith(API_PREFIX)) {
